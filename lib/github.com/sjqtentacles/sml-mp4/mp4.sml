@@ -16,15 +16,19 @@ struct
 
   fun byte (v,i) = Word8.toInt (Word8Vector.sub (v,i))
 
-  fun u16 (v,i) = byte (v,i)*256 + byte (v,i+1)
+  (* 32- and 64-bit fields do not fit a 32-bit `int`, so they are read as
+     LargeInt.int. *)
+  fun uint (v, i, n) : LargeInt.int =
+    let fun go (j, acc) =
+          if j >= n then acc
+          else go (j + 1, acc * 256 + Word8.toLargeInt (Word8Vector.sub (v, i + j)))
+    in go (0, 0) end
 
-  fun u32 (v,i) =
-    byte (v,i)*16777216 + byte (v,i+1)*65536 + byte (v,i+2)*256 + byte (v,i+3)
+  fun u32 (v,i) = uint (v, i, 4)
+  fun u64 (v,i) = uint (v, i, 8)
 
-  fun u64 (v,i) =
-    let val hi = u32 (v, i)
-        val lo = u32 (v, i+4)
-    in hi * 65536 * 65536 + lo end
+  (* NONE if the value does not fit `int`. *)
+  fun toInt (n : LargeInt.int) = SOME (LargeInt.toInt n) handle Overflow => NONE
 
   fun kindAt (v,i) = String.implode (List.tabulate (4, fn j => Char.chr (byte (v,i+j))))
 
@@ -33,35 +37,38 @@ struct
 
   fun isContainer k = List.exists (fn c => c = k) containers
 
+  (* Header length and declared size of the box at `off`; needs off + 8 <= limit. *)
+  fun header (v, off, limit) =
+    let val sz32 = u32 (v, off)
+    in
+      if sz32 = 1 andalso limit - off >= 16 then (16, u64 (v, off + 8))
+      else (8, sz32)
+    end
+
   fun parseBox (v, off, limit) =
-    if off + 8 > limit then NONE
+    if limit - off < 8 then NONE
     else
       let
-        val sz32 = u32 (v, off)
         val k = kindAt (v, off + 4)
-        val (headerLen, sz) =
-          if sz32 = 1 then
-            if off + 16 > limit then (8, sz32)
-            else (16, u64 (v, off + 8))
-          else (8, sz32)
-        val effSize = if sz = 0 then limit - off
-                      else if sz < headerLen then headerLen
-                      else sz
-        val endOff = off + effSize
-        val endClamped = if endOff > limit then limit else endOff
+        val (headerLen, sz) = header (v, off, limit)
+        val avail = limit - off
+        (* effective size: at least the header, at most what encloses the box *)
+        val size = if sz = 0 orelse sz > LargeInt.fromInt avail then avail
+                   else Int.max (headerLen, LargeInt.toInt sz)
+        val endOff = off + size
         val dataOff = off + headerLen
         val children =
-          if isContainer k andalso dataOff < endClamped
-          then parseRange (v, dataOff, endClamped)
+          if isContainer k andalso dataOff < endOff
+          then parseRange (v, dataOff, endOff)
           else []
       in
-        SOME (Box { kind = k, size = sz, offset = off
-                  , dataOffset = dataOff, children = children }, endClamped)
+        SOME (Box { kind = k, size = size, offset = off
+                  , dataOffset = dataOff, children = children }, endOff)
       end
 
   and parseRange (v, start, limit) =
     let fun loop (off, acc) =
-          if off + 8 > limit then List.rev acc
+          if limit - off < 8 then List.rev acc
           else case parseBox (v, off, limit) of
                    NONE => List.rev acc
                  | SOME (b, n) => if n <= off then List.rev acc
@@ -69,6 +76,8 @@ struct
     in loop (start, []) end
 
   fun parse v = parseRange (v, 0, Word8Vector.length v)
+
+  fun declaredSize v (Box b) = #2 (header (v, #offset b, #dataOffset b))
 
   fun findAll target boxes =
     List.concat
@@ -79,12 +88,15 @@ struct
   fun find target boxes =
     case findAll target boxes of [] => NONE | b :: _ => SOME b
 
+  (* Direct children at every step, trying each matching sibling in turn. *)
   fun path [] _ = NONE
-    | path [k] boxes = find k boxes
-    | path (k :: ks) boxes =
-        (case List.find (fn Box b => #kind b = k) boxes of
-             NONE => NONE
-           | SOME (Box b) => path ks (#children b))
+    | path _ [] = NONE
+    | path (k :: ks) ((b as Box { kind, children, ... }) :: rest) =
+        if kind <> k then path (k :: ks) rest
+        else if List.null ks then SOME b
+        else (case path ks children of
+                  NONE => path (k :: ks) rest
+                | found => found)
 
   fun payload v (Box b) =
     let
@@ -98,88 +110,98 @@ struct
 
   (* ---- typed box parsing; offsets are relative to the file vector ---- *)
 
-  fun ftyp v (Box b) =
-    if #kind b <> "ftyp" then NONE
-    else
-      let
-        val d = #dataOffset b
-        val total = #size b - (d - #offset b)
-        val avail = Word8Vector.length v - d
-        val len = Int.min (total, avail)
-      in
-        if len < 8 then NONE
-        else
-          let
-            val major = kindAt (v, d)
-            val minor = u32 (v, d + 4)
-            val nBrands = (len - 8) div 4
-            val compat = List.tabulate (nBrands, fn i => kindAt (v, d + 8 + i*4))
-          in
-            SOME { major = major, minor = minor, compatible = compat }
-          end
-      end
+  (* Number of payload bytes of a box that are present in the vector. *)
+  fun present v (Box b) =
+    Int.min (#size b - (#dataOffset b - #offset b),
+             Word8Vector.length v - #dataOffset b)
 
-  fun fullBox v (Box b) =
+  fun ftypLarge v (box as Box b) =
+    let
+      val d = #dataOffset b
+      val len = present v box
+    in
+      if #kind b <> "ftyp" orelse len < 8 then NONE
+      else
+        SOME { major = kindAt (v, d)
+             , minor = u32 (v, d + 4)
+             , compatible = List.tabulate ((len - 8) div 4,
+                                           fn i => kindAt (v, d + 8 + i*4)) }
+    end
+
+  fun ftyp v box =
+    case ftypLarge v box of
+        NONE => NONE
+      | SOME { major, minor, compatible } =>
+          Option.map (fn n => { major = major, minor = n, compatible = compatible })
+                     (toInt minor)
+
+  fun fullBox v (box as Box b) =
     let val d = #dataOffset b
-    in { version = byte (v, d), flags = byte (v, d+1)*65536 + byte (v, d+2)*256 + byte (v, d+3) } end
+    in
+      if present v box < 4 then raise Subscript
+      else { version = byte (v, d), flags = byte (v, d+1)*65536 + byte (v, d+2)*256 + byte (v, d+3) }
+    end
 
-  (* mvhd payload after the 4-byte FullBox header:
+  (* The two fields the header boxes are read for: a 32-bit one and the
+     duration, given their offsets in the payload for version 0 and 1. NONE if
+     the kind differs or the payload is too short to hold them. *)
+  fun headerFields (wanted, (a0, d0), (a1, d1)) v (box as Box b) =
+    let
+      val d = #dataOffset b
+      val len = present v box
+    in
+      if #kind b <> wanted orelse len < 4 then NONE
+      else if byte (v, d) = 1 then
+        if len < d1 + 8 then NONE else SOME (u32 (v, d + a1), u64 (v, d + d1))
+      else
+        if len < d0 + 4 then NONE else SOME (u32 (v, d + a0), u32 (v, d + d0))
+    end
+
+  (* mvhd and mdhd payload after the 4-byte FullBox header:
      v0: creation(4) modification(4) timescale(4) duration(4)
-     v1: creation(8) modification(8) timescale(4) duration(8) *)
-  fun mvhd v (Box b) =
-    if #kind b <> "mvhd" then NONE
-    else
-      let
-        val d = #dataOffset b
-        val version = byte (v, d)
-      in
-        if version = 1 then
-          SOME { timescale = u32 (v, d + 4 + 16), duration = u64 (v, d + 4 + 20) }
-        else
-          SOME { timescale = u32 (v, d + 4 + 8), duration = u32 (v, d + 4 + 12) }
-      end
-
-  (* tkhd: after FullBox header:
+     v1: creation(8) modification(8) timescale(4) duration(8)
+     tkhd:
      v0: creation(4) modification(4) trackId(4) reserved(4) duration(4)
      v1: creation(8) modification(8) trackId(4) reserved(4) duration(8) *)
-  fun tkhd v (Box b) =
-    if #kind b <> "tkhd" then NONE
-    else
-      let
-        val d = #dataOffset b
-        val version = byte (v, d)
-      in
-        if version = 1 then
-          SOME { trackId = u32 (v, d + 4 + 16), duration = u64 (v, d + 4 + 24) }
-        else
-          SOME { trackId = u32 (v, d + 4 + 8), duration = u32 (v, d + 4 + 16) }
-      end
+  val mvhdFields = headerFields ("mvhd", (12, 16), (20, 24))
+  val mdhdFields = headerFields ("mdhd", (12, 16), (20, 24))
+  val tkhdFields = headerFields ("tkhd", (12, 20), (20, 28))
 
-  (* mdhd: after FullBox header:
-     v0: creation(4) modification(4) timescale(4) duration(4)
-     v1: creation(8) modification(8) timescale(4) duration(8) *)
-  fun mdhd v (Box b) =
-    if #kind b <> "mdhd" then NONE
-    else
-      let
-        val d = #dataOffset b
-        val version = byte (v, d)
-      in
-        if version = 1 then
-          SOME { timescale = u32 (v, d + 4 + 16), duration = u64 (v, d + 4 + 20) }
-        else
-          SOME { timescale = u32 (v, d + 4 + 8), duration = u32 (v, d + 4 + 12) }
-      end
+  fun timed (t, d) = { timescale = t, duration = d }
+  fun track (t, d) = { trackId = t, duration = d }
+
+  fun mvhdLarge v box = Option.map timed (mvhdFields v box)
+  fun mdhdLarge v box = Option.map timed (mdhdFields v box)
+  fun tkhdLarge v box = Option.map track (tkhdFields v box)
+
+  (* Both fields as `int`, or NONE if either does not fit. *)
+  fun narrow NONE = NONE
+    | narrow (SOME (a, d)) =
+        (case (toInt a, toInt d) of
+             (SOME a, SOME d) => SOME (a, d)
+           | _ => NONE)
+
+  fun mvhd v box = Option.map timed (narrow (mvhdFields v box))
+  fun mdhd v box = Option.map timed (narrow (mdhdFields v box))
+  fun tkhd v box = Option.map track (narrow (tkhdFields v box))
 
   fun movieDuration v boxes =
     case path ["moov","mvhd"] boxes of
         NONE => NONE
-      | SOME box =>
-          (case mvhd v box of
+      | SOME (box as Box b) =>
+          (case mvhdFields v box of
                NONE => NONE
-             | SOME { timescale, duration } =>
-                 if timescale = 0 then NONE
-                 else SOME (real duration / real timescale))
+             | SOME (timescale, duration) =>
+                 let
+                   (* all ones in the field's own width: duration unknown *)
+                   val unknown : LargeInt.int =
+                     if byte (v, #dataOffset b) = 1 then 18446744073709551615
+                     else 4294967295
+                 in
+                   if timescale = 0 orelse duration = unknown then NONE
+                   else SOME (Real.fromLargeInt duration
+                              / Real.fromLargeInt timescale)
+                 end)
 
   fun toString boxes =
     let

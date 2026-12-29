@@ -19,6 +19,7 @@ val payloadLength : box -> int
 
 (* tree *)
 val parse       : Word8Vector.vector -> box list
+val declaredSize : Word8Vector.vector -> box -> LargeInt.int   (* size field as written *)
 val isContainer : string -> bool
 val findAll     : string -> box list -> box list
 val find        : string -> box list -> box option
@@ -31,6 +32,8 @@ val fullBox : Word8Vector.vector -> box -> { version:int, flags:int }
 val mvhd    : Word8Vector.vector -> box -> { timescale:int, duration:int } option
 val tkhd    : Word8Vector.vector -> box -> { trackId:int, duration:int } option
 val mdhd    : Word8Vector.vector -> box -> { timescale:int, duration:int } option
+(* the same with LargeInt.int fields, for values that do not fit `int` *)
+val ftypLarge/mvhdLarge/tkhdLarge/mdhdLarge
 val movieDuration : Word8Vector.vector -> box list -> real option   (* seconds *)
 val toString : box list -> string
 ```
@@ -70,8 +73,14 @@ Recognized container boxes (descended into): `moov`, `trak`, `mdia`, `minf`,
   `size == 0` box-to-EOF) plus the metadata boxes listed above. Other payloads
   (sample tables, codec config, `uuid` types) are left as raw bytes.
 - `mvhd`/`tkhd`/`mdhd` handle FullBox version 0 and version 1 layouts.
-- 64-bit sizes/durations are read into the platform `int`; extremely large
-  files may exceed a narrow `int` range.
+- `size` is what lies in the file: a size-0 box runs to the end of what encloses
+  it, and a declared size that runs past the enclosing box or file is clamped.
+  `declaredSize` gives the size field as written.
+- `path` follows direct children only; use `find` to search at any depth.
+- `ftyp`/`mvhd`/`tkhd`/`mdhd` return `NONE` when a field does not fit the
+  platform `int` (2^31 and above on MLton); the `...Large` versions return it.
+- `movieDuration` is `NONE` when the file marks its duration as unknown (all
+  ones).
 
 ## Example
 
